@@ -145,6 +145,15 @@ button{font-family:inherit}
 .modes .dirsel select{position:absolute;inset:0;opacity:0;width:100%;height:100%;font-size:16px;cursor:pointer}
 .dir-arrow-big{width:96px;height:96px;pointer-events:none;filter:drop-shadow(0 1px 2px rgba(0,0,0,.35))}
 .modes button.on{background:var(--panel);color:var(--accent);box-shadow:0 1px 4px rgba(0,0,0,.12)}
+.hlrow{display:flex;align-items:center;gap:10px;margin:-2px 2px 10px;font-size:14px;cursor:pointer;user-select:none}
+.hlrow .i{width:18px;height:18px;color:var(--pin)}
+.hlrow span{flex:1}
+.switch{position:relative;width:46px;height:26px;flex:none}
+.switch input{opacity:0;width:0;height:0;position:absolute}
+.switch i{position:absolute;inset:0;border-radius:13px;background:var(--line);transition:background .2s}
+.switch i::after{content:"";position:absolute;left:3px;top:3px;width:20px;height:20px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.3);transition:transform .2s}
+.switch input:checked + i{background:var(--accent)}
+.switch input:checked + i::after{transform:translateX(20px)}
 .hint{font-size:12.5px;color:var(--muted);margin:8px 2px 0;display:flex;gap:6px;align-items:center}
 #status{font-size:13.5px;margin:12px 2px 4px;color:var(--muted);min-height:18px;line-height:1.35}
 .progress{height:4px;background:var(--line);border-radius:2px;overflow:hidden;display:none;margin-top:12px}
@@ -391,6 +400,8 @@ body.drawing #map,body.drawing #map *{cursor:crosshair;touch-action:none!importa
         </select>
       </label>
     </div>
+    <label class="hlrow" for="hlToggle"><svg class="i"><use href="#i-star"/></svg><span>Highlights einbeziehen</span>
+      <span class="switch" style="flex:none"><input type="checkbox" id="hlToggle"><i></i></span></label>
     <div class="startinfo" id="startinfo"></div>
     <div class="row">
       <div class="dist">
@@ -1163,6 +1174,12 @@ function hlKind(t){
   return null;
 }
 const hlCache = {};
+function highlightsOn(){ return store.get("highlights", "0") === "1"; }
+$("hlToggle").checked = highlightsOn();
+$("hlToggle").onchange = () => {
+  store.set("highlights", $("hlToggle").checked ? "1" : "0");
+  if (results.length) status("Für die neue Einstellung bitte neu suchen.");
+};
 async function fetchHighlights(lat, lng, radius){
   const key = `${lat.toFixed(3)},${lng.toFixed(3)},${Math.round(radius / 1000)}`;
   if (hlCache[key]) return hlCache[key];
@@ -1925,9 +1942,11 @@ async function search(){
   let requests = 0, okCount = 0, errCount = 0, lastErr = "", stopped = "", rateWaits = 0;
   // Phase 1: bevorzugtes Profil der gewählten Aktivität/Wege. Phase 2 (nur falls nötig): Ausweich-Profil.
   const tol = tolKm(target);
-  status("Suche Highlights in der Umgebung …");
-  const hl = await fetchHighlights(start.lat, start.lng, Math.min(25000, target * 1000 * 0.42));
-  const plans = highlightPlans(hl, [start.lat, start.lng], target * 1000, direction());
+  // Highlights nur, wenn eingeschaltet (Schalter im unteren Feld)
+  const useHl = highlightsOn();
+  if (useHl) status("Suche Highlights in der Umgebung …");
+  const hl = useHl ? await fetchHighlights(start.lat, start.lng, Math.min(25000, target * 1000 * 0.42)) : [];
+  const plans = useHl ? highlightPlans(hl, [start.lat, start.lng], target * 1000, direction()) : [];
   const phases = phasesNow().map(([profile, nature], k) => ({ profile, nature, budget: k === 0 ? 15 : 99 }));
   try {
     for (const ph of phases){
