@@ -265,6 +265,8 @@ body.drawing #map,body.drawing #map *{cursor:crosshair;touch-action:none!importa
 .start-pin{width:28px;height:28px;border-radius:50% 50% 50% 0;transform:rotate(-45deg);background:var(--pin);border:3px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,.35)}
 .dir-arrow{width:16px;height:16px;display:grid;place-items:center;pointer-events:none}
 .dir-arrow svg{display:block;filter:drop-shadow(0 0 1px rgba(0,0,0,.6))}
+.hl-pin{width:28px;height:28px;border-radius:50%;background:var(--pin);color:#fff;display:grid;place-items:center;border:2.5px solid #fff;box-shadow:0 1px 5px rgba(0,0,0,.4)}
+.hl-pin .i{width:15px;height:15px;fill:currentColor;stroke-width:1.5}
 .km-mark{width:22px;height:22px;border-radius:50%;background:#fff;color:#1d2a22;border:2.5px solid var(--rc,#2f8a4a);
   font:700 11px/17px Roboto,system-ui,sans-serif;text-align:center;box-shadow:0 1px 4px rgba(0,0,0,.35);pointer-events:none}
 </style>
@@ -934,6 +936,10 @@ function updateNav(p){
     nav.spoken["f" + key] = true;
     speak(next.st.type === 10 ? `Noch ${spokenDist(next.dist).replace("Metern", "Meter").replace("Kilometern", "Kilometer")} bis zum Ziel` : `In ${spokenDist(next.dist)} ${phrase.charAt(0).toLowerCase() + phrase.slice(1)}`);
   }
+  // Highlight in der Nähe ansagen (einmal je Highlight)
+  (r.highlights || []).forEach((h, k) => {
+    if (!nav.spoken["h" + k] && haversine(p, h.ll) < 120){ nav.spoken["h" + k] = true; speak(`Highlight: ${h.name !== h.kind ? h.kind + " " + h.name : h.kind}.`); }
+  });
   // Kilometer-Ansage nach tatsächlich gelaufener Strecke
   if (nav.kmPending){ nav.kmPending = false; if (remaining > 300) speak(`${nav.km} Kilometer ${doneWord()}, noch ${fmt(remaining / 1000)} Kilometer.`); }
 }
@@ -1134,6 +1140,111 @@ async function orsDirLoop(profile, lengthM, seed, nature, brg){
     catch(e){ err = e; if (!(e.status === 404 || /routable|radius/i.test(e.message || ""))) throw e; await sleep(REQ_GAP_MS / 2); }
   }
   throw err;
+}
+
+
+/* ---------- Highlights: Aussichtspunkte, Gipfel, Höhlen, Burgen … ---------- */
+// Quelle: OpenStreetMap über die Overpass-Schnittstelle (kostenlos, ohne Schlüssel). Einmal je Suche abgefragt.
+function hlKind(t){
+  if (t.tourism === "viewpoint") return ["Aussichtspunkt", 3];
+  if (t.man_made === "tower" && /observation/.test(t["tower:type"] || "")) return ["Aussichtsturm", 3];
+  if (t.natural === "cave_entrance") return ["Höhle", 3];
+  if (t.waterway === "waterfall" || t.natural === "waterfall") return ["Wasserfall", 3];
+  if (t.natural === "arch") return ["Felsentor", 3];
+  if (t.historic === "castle") return ["Burg/Schloss", 3];
+  if (t.natural === "peak") return ["Gipfel", 2.5];
+  if (t.historic === "ruins") return ["Ruine", 2.5];
+  if (t.tourism === "attraction") return ["Sehenswürdigkeit", 2];
+  if (t.natural === "spring") return ["Quelle", 1.5];
+  if (t.natural === "rock" || t.natural === "stone") return ["Felsen", 1.5];
+  if (t.natural === "tree") return ["Naturdenkmal", 1.5];
+  if (t.historic === "monument" || t.historic === "archaeological_site") return ["Denkmal", 1.5];
+  if (t.leisure === "bird_hide") return ["Vogelbeobachtung", 1.5];
+  return null;
+}
+const hlCache = {};
+async function fetchHighlights(lat, lng, radius){
+  const key = `${lat.toFixed(3)},${lng.toFixed(3)},${Math.round(radius / 1000)}`;
+  if (hlCache[key]) return hlCache[key];
+  const A = `(around:${Math.round(radius)},${lat.toFixed(5)},${lng.toFixed(5)})`;
+  const q = `[out:json][timeout:20];(node["tourism"="viewpoint"]${A};node["man_made"="tower"]["tower:type"="observation"]${A};` +
+            `node["natural"~"^(peak|cave_entrance|waterfall|arch)$"]${A};node["natural"~"^(spring|rock|stone)$"]["name"]${A};` +
+            `node["natural"="tree"]["denotation"="natural_monument"]${A};nwr["waterway"="waterfall"]${A};nwr["historic"~"^(castle|ruins)$"]${A};` +
+            `node["historic"~"^(monument|archaeological_site)$"]["name"]${A};nwr["tourism"="attraction"]["name"]${A};node["leisure"="bird_hide"]${A};);out center 400;`;
+  for (const host of ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"]){
+    try {
+      const r = await Promise.race([fetch(host + "?data=" + encodeURIComponent(q)), sleep(25000).then(() => null)]);
+      if (!r || !r.ok) continue;
+      const j = await r.json(), out = [];
+      for (const e of (j.elements || [])){
+        const t = e.tags || {}, k = hlKind(t); if (!k) continue;
+        const la = e.lat ?? (e.center && e.center.lat), lo = e.lon ?? (e.center && e.center.lon);
+        if (la == null || lo == null) continue;
+        out.push({ ll: [la, lo], name: t.name || k[0], kind: k[0], w: k[1] + (t.name ? 0.5 : 0) });
+      }
+      out.sort((a, b) => b.w - a.w);
+      const merged = [];
+      for (const h of out) if (!merged.some(m => fastD(m.ll, h.ll) < 150)) merged.push(h);   // Burg + Aussicht am selben Ort = ein Highlight
+      return (hlCache[key] = merged.slice(0, 120));
+    } catch(e){}
+  }
+  return (hlCache[key] = []);
+}
+// Rundkurs-Pläne über 1–2 Highlights, deren Umfang (Luftlinie × Umwegfaktor) zur Wunschlänge passt
+function highlightPlans(hl, S, lengthM, dirB){
+  const fac = Number(store.get("poiFactor", "1.3")) || 1.3, goal = lengthM / fac;
+  const adiff = (a, b) => Math.abs(((a - b) % 360 + 540) % 360 - 180);
+  let C = hl.map(h => ({ h, d: fastD(S, h.ll), b: bearing(S, h.ll) })).filter(c => c.d > 200 && c.d < goal * 0.46);
+  if (dirB !== null) C = C.filter(c => adiff(c.b, dirB) <= 70);
+  const plans = [];
+  for (let i = 0; i < C.length; i++){
+    for (let j = i + 1; j < C.length; j++){
+      const a = C[i], b = C[j], ang = adiff(a.b, b.b);
+      if (ang < 25 || ang > 160) continue;
+      const per = a.d + fastD(a.h.ll, b.h.ll) + b.d;
+      if (per < goal * 0.8 || per > goal * 1.12) continue;
+      const cw = ((b.b - a.b + 360) % 360) < 180;               // im Uhrzeigersinn anfahren
+      plans.push({ pts: cw ? [a.h.ll, b.h.ll] : [b.h.ll, a.h.ll], hs: [a.h, b.h], w: a.h.w + b.h.w, per });
+    }
+    // ein Highlight + Hilfspunkt seitlich, so dass der Umfang passt
+    const a = C[i];
+    for (const side of [-60, 60]){
+      let best = null;
+      for (let k = 0.3; k <= 1.6; k += 0.1){
+        const x = a.d * k, X = destPoint(S, a.b + side, x), per = a.d + fastD(a.h.ll, X) + x;
+        if (!best || Math.abs(per - goal) < Math.abs(best.per - goal)) best = { X, per };
+      }
+      if (best && Math.abs(best.per - goal) < goal * 0.12)
+        plans.push({ pts: side > 0 ? [a.h.ll, best.X] : [best.X, a.h.ll], hs: [a.h], w: a.h.w * 0.9, per: best.per });
+    }
+  }
+  // Wertvolle Highlights zuerst, aber Pläne mit passender Länge bevorzugen
+  const val = x => x.w - Math.abs(x.per - goal) / goal * 8;
+  plans.sort((x, y) => val(y) - val(x));
+  const out = [], used = new Map();
+  for (const pl of plans){                                    // Abwechslung: jedes Highlight höchstens zweimal
+    const ks = pl.hs.map(h => h.ll.join(","));
+    if (ks.some(k => (used.get(k) || 0) >= 2)) continue;
+    out.push(pl); ks.forEach(k => used.set(k, (used.get(k) || 0) + 1));
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+async function orsPoiLoop(profile, plan, nature){
+  const S = [start.lat, start.lng], pts = [S, ...plan.pts, S];
+  let err = null;
+  for (const rad of [150, 500, -1]){
+    try { return mergeLegs(await orsVia(profile, pts, nature, pts.map((q, i) => (i === 0 || i === pts.length - 1) ? 350 : rad))); }
+    catch(e){ err = e; if (!(e.status === 404 || /routable|radius/i.test(e.message || ""))) throw e; await sleep(REQ_GAP_MS / 2); }
+  }
+  throw err;
+}
+// Welche Highlights liegen an der Runde (bis 70 m)? Bonus für die Bewertung.
+function tagHighlights(r, hl){
+  if (!hl || !hl.length){ r.highlights = []; return; }
+  const rs = resampleLL(r.coords, 20);
+  r.highlights = hl.filter(h => nearestD(h.ll, rs) < 70).map(h => ({ ll: h.ll, name: h.name, kind: h.kind, w: h.w }));
+  r.score += Math.min(40, r.highlights.reduce((s, h) => s + h.w, 0) * 6);
 }
 
 /* ---------- Distanz ---------- */
@@ -1814,6 +1925,9 @@ async function search(){
   let requests = 0, okCount = 0, errCount = 0, lastErr = "", stopped = "", rateWaits = 0;
   // Phase 1: bevorzugtes Profil der gewählten Aktivität/Wege. Phase 2 (nur falls nötig): Ausweich-Profil.
   const tol = tolKm(target);
+  status("Suche Highlights in der Umgebung …");
+  const hl = await fetchHighlights(start.lat, start.lng, Math.min(25000, target * 1000 * 0.42));
+  const plans = highlightPlans(hl, [start.lat, start.lng], target * 1000, direction());
   const phases = phasesNow().map(([profile, nature], k) => ({ profile, nature, budget: k === 0 ? 15 : 99 }));
   try {
     for (const ph of phases){
@@ -1833,9 +1947,12 @@ async function search(){
         const points = [5, 4, 6, 5, 7, 4][requests % 6];   // mehr Punkte = rundere Runde, weniger Hin-und-zurück
         const seed = Math.floor(Math.random() * 10000);
         const jitter = 0.92 + Math.random() * 0.16;
-        let f;
+        let f, plan = null;
+        // Jede zweite Anfrage (mit Richtung: jede) führt gezielt über Highlights, solange passende Pläne da sind
+        if (plans.length && (dirB !== null || requests % 2 === 1)) plan = plans.shift();
         try {
-          f = dirB === null ? await orsRoundTrip(ph.profile, Math.min(100000, target * 1000 * factor * jitter), points, seed, ph.nature)
+          f = plan ? await orsPoiLoop(ph.profile, plan, ph.nature)
+            : dirB === null ? await orsRoundTrip(ph.profile, Math.min(100000, target * 1000 * factor * jitter), points, seed, ph.nature)
                             : await orsDirLoop(ph.profile, Math.min(100000, target * 1000 * factor * jitter), seed, ph.nature, dirB);
         }
         catch(e){
@@ -1857,9 +1974,16 @@ async function search(){
         if (f){
           okCount++;
           const r = analyse(f);
-          // Längenfaktor nachjustieren, damit die nächsten Versuche näher am Ziel liegen
-          const ratio = target / r.distKm;
-          if (isFinite(ratio) && r.distKm > 0.3) factor = Math.min(1.5, Math.max(0.35, factor * Math.pow(ratio, 0.6)));
+          tagHighlights(r, hl);
+          if (plan){
+            // Umwegfaktor der Highlight-Runden lernen (Wegstrecke / Luftlinien-Umfang)
+            const fNow = r.distKm * 1000 / plan.per, old = Number(store.get("poiFactor", "1.3")) || 1.3;
+            if (isFinite(fNow) && fNow > 1 && fNow < 3) store.set("poiFactor", String(Math.round((old * 0.7 + fNow * 0.3) * 100) / 100));
+          } else {
+            // Längenfaktor nachjustieren, damit die nächsten Versuche näher am Ziel liegen
+            const ratio = target / r.distKm;
+            if (isFinite(ratio) && r.distKm > 0.3) factor = Math.min(1.5, Math.max(0.35, factor * Math.pow(ratio, 0.6)));
+          }
           r.dev = r.distKm - target;
           r.relaxed = ph !== phases[0]; r.profile = ph.profile; r.weight = ph.nature;
           if (Math.abs(r.dev) <= tol){
@@ -1957,6 +2081,7 @@ function render(keepView){
         <span title="${r.clockwise ? "im Uhrzeigersinn" : "gegen den Uhrzeigersinn"}">${ic(r.clockwise ? "cw" : "ccw")}</span>
       </div>
       ${r.outside ? `<div class="hint">${ic("warn", "s")}${r.dev > 0 ? "+" : "−"}${fmt(Math.abs(r.dev))} km zur Wunschdistanz</div>` : ""}
+      ${r.highlights && r.highlights.length ? `<div class="hint" style="color:var(--pin)">${ic("star", "s")}${r.highlights.slice(0, 3).map(h => escapeHtml(h.name === h.kind ? h.kind : h.kind + " " + h.name)).join(" · ")}${r.highlights.length > 3 ? ` +${r.highlights.length - 3}` : ""}</div>` : ""}
       ${r.spursRemoved ? `<div class="hint">${ic("scissors", "s")}${r.spursRemoved === 1 ? "1 Stichweg" : r.spursRemoved + " Stichwege"} entfernt</div>` : ""}
       ${r.relaxed && !r.outside && !r.drawn ? `<div class="hint">${ic("road", "s")}nur mit mehr Straße möglich</div>` : ""}
       <div class="actions">
@@ -2044,6 +2169,9 @@ function drawDecor(r, color){
   if (!r) return;
   decor = L.layerGroup().addTo(map);
   const cum = r.cum || (r.cum = cumulative(r.coords)), total = cum[cum.length - 1];
+  (r.highlights || []).forEach(h => L.marker(h.ll, { zIndexOffset: 500, icon: L.divIcon({ className: "", iconSize: [28, 28], iconAnchor: [14, 14],
+    html: `<div class="hl-pin" title="${escapeHtml(h.kind + (h.name !== h.kind ? ": " + h.name : ""))}"><svg class="i"><use href="#i-star"/></svg></div>` }) })
+    .bindTooltip(escapeHtml(h.name !== h.kind ? `${h.kind}: ${h.name}` : h.kind), { direction: "top", offset: [0, -12] }).addTo(decor));
   // doppelt gelaufene Abschnitte: weiß gestrichelt über der Route
   (r.doubled || []).forEach(seg => L.polyline(seg, { color: "#fff", weight: 2.5, opacity: 0.95, dashArray: "4 7", interactive: false }).addTo(decor));
   // Richtungspfeile
@@ -2733,7 +2861,7 @@ function fmt(v){ return v.toFixed(1).replace(".", ","); }
 function escapeHtml(s){ return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c])); }
 
 // Testzugang für automatische Tests
-window.__app = { snapshotRun, offerPhoto, renderShot, shot, snap: snapToRoute, edit, draw, startEdit, endEdit, editTap, reroute, startDraw, endDraw, sketchSearch, flatEquivalent, durText, gradeFactor, mergeLegs, buildViaRoute, applyTheme, steepness, chooseStart, get startLabel(){ return startLabel; }, reverseRoute, get sortMode(){ return sortMode; }, pruneSpurs, checkBattery, speak, plug, get locked(){ return locked; }, toggleSave, restore, setStart, analyse, overlap, crossings, roundness, isDuplicate, search, startNav, updateNav, nav, get results(){ return results; } };
+window.__app = { fetchHighlights, highlightPlans, snapshotRun, offerPhoto, renderShot, shot, snap: snapToRoute, edit, draw, startEdit, endEdit, editTap, reroute, startDraw, endDraw, sketchSearch, flatEquivalent, durText, gradeFactor, mergeLegs, buildViaRoute, applyTheme, steepness, chooseStart, get startLabel(){ return startLabel; }, reverseRoute, get sortMode(){ return sortMode; }, pruneSpurs, checkBattery, speak, plug, get locked(){ return locked; }, toggleSave, restore, setStart, analyse, overlap, crossings, roundness, isDuplicate, search, startNav, updateNav, nav, get results(){ return results; } };
 
 if (!getKey()) setTimeout(askKey, 600);
 })();
