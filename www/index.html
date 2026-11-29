@@ -619,6 +619,7 @@ function setStart(lat, lng, label, keepResults){
   } else startMarker.setLatLng([lat, lng]);
   updateStartInfo(); showDirection();
   if (!keepResults) clearRoutes();
+  setTimeout(prefetchHighlights, 300);
 }
 function startText(){ return startLabel ? escapeHtml(startLabel) : start.lat.toFixed(5) + ", " + start.lng.toFixed(5); }
 function updateStartInfo(){
@@ -1178,35 +1179,75 @@ function highlightsOn(){ return store.get("highlights", "0") === "1"; }
 $("hlToggle").checked = highlightsOn();
 $("hlToggle").onchange = () => {
   store.set("highlights", $("hlToggle").checked ? "1" : "0");
+  prefetchHighlights();
   if (results.length) status("Für die neue Einstellung bitte neu suchen.");
 };
-async function fetchHighlights(lat, lng, radius){
-  const key = `${lat.toFixed(3)},${lng.toFixed(3)},${Math.round(radius / 1000)}`;
-  if (hlCache[key]) return hlCache[key];
-  const A = `(around:${Math.round(radius)},${lat.toFixed(5)},${lng.toFixed(5)})`;
-  const q = `[out:json][timeout:20];(node["tourism"="viewpoint"]${A};node["man_made"="tower"]["tower:type"="observation"]${A};` +
-            `node["natural"~"^(peak|cave_entrance|waterfall|arch)$"]${A};node["natural"~"^(spring|rock|stone)$"]["name"]${A};` +
-            `node["natural"="tree"]["denotation"="natural_monument"]${A};nwr["waterway"="waterfall"]${A};nwr["historic"~"^(castle|ruins)$"]${A};` +
-            `node["historic"~"^(monument|archaeological_site)$"]["name"]${A};nwr["tourism"="attraction"]["name"]${A};node["leisure"="bird_hide"]${A};);out center 400;`;
-  for (const host of ["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter"]){
-    try {
-      const r = await Promise.race([fetch(host + "?data=" + encodeURIComponent(q)), sleep(25000).then(() => null)]);
-      if (!r || !r.ok) continue;
-      const j = await r.json(), out = [];
-      for (const e of (j.elements || [])){
-        const t = e.tags || {}, k = hlKind(t); if (!k) continue;
-        const la = e.lat ?? (e.center && e.center.lat), lo = e.lon ?? (e.center && e.center.lon);
-        if (la == null || lo == null) continue;
-        out.push({ ll: [la, lo], name: t.name || k[0], kind: k[0], w: k[1] + (t.name ? 0.5 : 0) });
-      }
-      out.sort((a, b) => b.w - a.w);
-      const merged = [];
-      for (const h of out) if (!merged.some(m => fastD(m.ll, h.ll) < 150)) merged.push(h);   // Burg + Aussicht am selben Ort = ein Highlight
-      return (hlCache[key] = merged.slice(0, 120));
-    } catch(e){}
-  }
-  return (hlCache[key] = []);
+// Schnell: Rechteck statt Kreis (bbox ist bei Overpass deutlich schneller), beide Server gleichzeitig,
+// nach 12 s aufgeben; Ergebnisse 30 Tage auf dem Handy merken und für kleinere Suchen im selben Gebiet wiederverwenden.
+const HL_TTL = 30 * 864e5, HL_SLOTS = 8;
+function hlStored(){ try { return JSON.parse(store.get("hlStore", "[]")) || []; } catch(e){ return []; } }
+function hlLookup(lat, lng, radius){
+  const now = Date.now();
+  for (const e of hlStored()) if (now - e.t < HL_TTL && fastD([lat, lng], e.c) + radius <= e.r * 1.05) return e.h;
+  return null;
 }
+function hlKeep(c, r, h){
+  const list = hlStored().filter(e => Date.now() - e.t < HL_TTL && !(fastD(c, e.c) + e.r <= r));   // umschlossene Einträge ersetzen
+  list.unshift({ c, r, t: Date.now(), h: h.map(x => ({ ll: [+x.ll[0].toFixed(5), +x.ll[1].toFixed(5)], name: x.name, kind: x.kind, w: x.w })) });
+  try { store.set("hlStore", JSON.stringify(list.slice(0, HL_SLOTS))); } catch(e){ try { store.set("hlStore", JSON.stringify(list.slice(0, 2))); } catch(_){} }
+}
+function hlParse(j, lat, lng, radius){
+  const out = [];
+  for (const e of (j.elements || [])){
+    const t = e.tags || {}, k = hlKind(t); if (!k) continue;
+    const la = e.lat ?? (e.center && e.center.lat), lo = e.lon ?? (e.center && e.center.lon);
+    if (la == null || lo == null || fastD([lat, lng], [la, lo]) > radius) continue;   // Ecken des Rechtecks weglassen
+    out.push({ ll: [la, lo], name: t.name || k[0], kind: k[0], w: k[1] + (t.name ? 0.5 : 0) });
+  }
+  out.sort((a, b) => b.w - a.w);
+  const merged = [];
+  for (const h of out) if (!merged.some(m => fastD(m.ll, h.ll) < 150)) merged.push(h);   // Burg + Aussicht am selben Ort = ein Highlight
+  return merged.slice(0, 120);
+}
+const hlPending = {};
+function fetchHighlights(lat, lng, radius){
+  radius = Math.max(2000, Math.ceil(radius / 1000) * 1000);
+  const mem = Object.values(hlCache).find(e => fastD([lat, lng], e.c) + radius <= e.r * 1.05);
+  if (mem) return Promise.resolve(mem.h);
+  const kept = hlLookup(lat, lng, radius);
+  if (kept){ hlCache[lat + "," + lng + "," + radius] = { c: [lat, lng], r: radius, h: kept }; return Promise.resolve(kept); }
+  const key = `${lat.toFixed(3)},${lng.toFixed(3)},${radius}`;
+  if (hlPending[key]) return hlPending[key];
+  const dLat = radius / 110540, dLng = radius / (111320 * Math.cos(lat * Math.PI / 180));
+  const bb = [lat - dLat, lng - dLng, lat + dLat, lng + dLng].map(v => v.toFixed(4)).join(",");
+  // wenige, gebündelte Abfragen; Wege/Flächen nur bei Burgen, Ruinen und Wasserfällen
+  const q = `[out:json][timeout:12][bbox:${bb}];(` +
+            `node["tourism"~"^(viewpoint|attraction)$"];node["natural"~"^(peak|cave_entrance|waterfall|arch|spring|rock|stone|tree)$"];` +
+            `node["man_made"="tower"]["tower:type"="observation"];node["historic"~"^(castle|ruins|monument|archaeological_site)$"];` +
+            `node["waterway"="waterfall"];node["leisure"="bird_hide"];way["historic"~"^(castle|ruins)$"];way["tourism"="attraction"]["name"];` +
+            `);out center qt 1500;`;
+  const ctrls = [];
+  const one = host => {
+    const c = new AbortController(); ctrls.push(c);
+    return fetch(host + "?data=" + encodeURIComponent(q), { signal: c.signal })
+      .then(r => { if (!r.ok) throw new Error("http " + r.status); return r.json(); });
+  };
+  const job = Promise.race([
+      Promise.any(["https://overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter",
+                   "https://maps.mail.ru/osm/tools/overpass/api/interpreter"].map(one)),
+      sleep(12000).then(() => { throw new Error("timeout"); })])
+    .then(j => {
+      const h = hlParse(j, lat, lng, radius);
+      hlCache[key] = { c: [lat, lng], r: radius, h }; hlKeep([lat, lng], radius, h);
+      return h;
+    })
+    .catch(() => [])
+    .finally(() => { ctrls.forEach(c => { try { c.abort(); } catch(e){} }); delete hlPending[key]; });
+  return (hlPending[key] = job);
+}
+function hlRadius(targetKm){ return Math.min(25000, targetKm * 1000 * 0.42); }
+// Sobald ein Start feststeht und der Schalter an ist, schon im Hintergrund laden – dann ist bei „Suchen“ meist alles da
+function prefetchHighlights(){ if (start && highlightsOn()) fetchHighlights(start.lat, start.lng, hlRadius(km()) * 1.25); }
 // Rundkurs-Pläne über 1–2 Highlights, deren Umfang (Luftlinie × Umwegfaktor) zur Wunschlänge passt
 function highlightPlans(hl, S, lengthM, dirB){
   const fac = Number(store.get("poiFactor", "1.3")) || 1.3, goal = lengthM / fac;
@@ -1269,7 +1310,7 @@ function km(){ const A = ACT[activity()], v = parseFloat(String($("km").value).r
 const kmKey = () => "km_" + activity();
 $("minus").onclick = () => { const A = ACT[activity()]; $("km").value = Math.max(A.min, km() - A.step); store.set(kmKey(), $("km").value); };
 $("plus").onclick  = () => { const A = ACT[activity()]; $("km").value = Math.min(A.max, km() + A.step); store.set(kmKey(), $("km").value); };
-$("km").onchange = () => store.set(kmKey(), km());
+$("km").onchange = () => { store.set(kmKey(), km()); prefetchHighlights(); };
 function applyActivity(){
   const a = activity(), A = ACT[a];
   $("km").min = A.min; $("km").max = A.max; $("km").step = A.step;
@@ -1944,9 +1985,22 @@ async function search(){
   const tol = tolKm(target);
   // Highlights nur, wenn eingeschaltet (Schalter im unteren Feld)
   const useHl = highlightsOn();
-  if (useHl) status("Suche Highlights in der Umgebung …");
-  const hl = useHl ? await fetchHighlights(start.lat, start.lng, Math.min(25000, target * 1000 * 0.42)) : [];
-  const plans = useHl ? highlightPlans(hl, [start.lat, start.lng], target * 1000, direction()) : [];
+  // Highlights laden parallel zur Routensuche; höchstens 1,5 s darauf warten (meist schon vorgeladen)
+  let hl = [], plans = [], hlReady = !useHl;
+  const hlJob = useHl ? fetchHighlights(start.lat, start.lng, hlRadius(target)).then(h => { hl = h; hlReady = true; return h; }) : null;
+  if (hlJob){ status("Highlights …"); await Promise.race([hlJob, sleep(1500)]); }
+  let hlUsed = false;
+  const takeHighlights = () => {
+    if (!hlReady || hlUsed) return; hlUsed = true;
+    plans = highlightPlans(hl, [start.lat, start.lng], target * 1000, direction());
+    // schon gefundene Runden nachträglich auf Highlights prüfen
+    if (hl.length && (found.length || near.length)){
+      for (const r of found.concat(near)) tagHighlights(r, hl);
+      found.sort((a, b) => (b.score - Math.abs(b.dev) * 6) - (a.score - Math.abs(a.dev) * 6));
+      if (found.length){ results = found.slice(0, WANT_RESULTS); render(); }
+    }
+  };
+  takeHighlights();
   const phases = phasesNow().map(([profile, nature], k) => ({ profile, nature, budget: k === 0 ? 15 : 99 }));
   try {
     for (const ph of phases){
@@ -1968,6 +2022,7 @@ async function search(){
         const jitter = 0.92 + Math.random() * 0.16;
         let f, plan = null;
         // Jede zweite Anfrage (mit Richtung: jede) führt gezielt über Highlights, solange passende Pläne da sind
+        takeHighlights();
         if (plans.length && (dirB !== null || requests % 2 === 1)) plan = plans.shift();
         try {
           f = plan ? await orsPoiLoop(ph.profile, plan, ph.nature)
@@ -2018,6 +2073,7 @@ async function search(){
       }
       store.set(fKey, String(factor));
     }
+    if (hlJob && !hlUsed){ await Promise.race([hlJob, sleep(3000)]); takeHighlights(); }
     const stopNote = stopped === "quota" ? "Routendienst lehnt ab (Kontingent). In ein paar Minuten erneut – Stand in den Einstellungen."
                    : stopped === "key" ? lastErr + " – Einstellungen prüfen."
                    : stopped === "rate" ? "Der Routendienst bremst gerade (zu viele Anfragen). Bitte in ein paar Minuten nochmal suchen." : "";
