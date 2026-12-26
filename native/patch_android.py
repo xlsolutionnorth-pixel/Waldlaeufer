@@ -31,6 +31,12 @@ if 'android.hardware.camera' not in m:
 if 'android.intent.action.TTS_SERVICE' not in m:
     add.append('    <queries><intent><action android:name="android.intent.action.TTS_SERVICE" /></intent></queries>')
 m = m.replace("</manifest>", "\n".join(add) + "\n</manifest>")
+# Bildschirm nicht drehen: App bleibt immer im Hochformat (auch wenn das Handy schräg in der Tasche steckt)
+if 'android:screenOrientation' not in m:
+    m = re.sub(r'(<activity\b[^>]*?android:name="[^"]*MainActivity")', r'\1\n            android:screenOrientation="portrait"', m, count=1)
+    if 'android:screenOrientation' not in m:
+        m = re.sub(r'<activity\b', '<activity android:screenOrientation="portrait"', m, count=1)
+
 open(manifest_path, "w", encoding="utf-8").write(m)
 print("Manifest ergänzt:", len(add), "Einträge")
 

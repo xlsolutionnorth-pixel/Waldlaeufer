@@ -238,6 +238,16 @@ button{font-family:inherit}
 .nav .nfoot button.end{background:rgba(255,255,255,.92);color:var(--danger)}
 .nav.off{background:var(--danger)}
 body.navigating .topbar,body.navigating #suggest,body.navigating #layerBtn{display:none}
+.nav .nfoot button#navOrient{position:relative}
+.nav .nfoot button#navOrient .needle{display:grid;place-items:center;transition:transform .7s ease-out}
+.nav .nfoot button#navOrient b{position:absolute;bottom:3px;right:5px;font-size:9px;font-weight:700;opacity:.85}
+/* Fahrtrichtung oben: die Karte wird gedreht, Beschriftungen drehen zurück, damit sie lesbar bleiben */
+body.headup #map{transition:transform .7s ease-out}
+body.headup .km-mark,body.headup .hl-pin,body.headup .leaflet-tooltip{rotate:var(--hu,0deg)}
+body.headup .leaflet-control-attribution{display:none}
+#huAttr{display:none;position:absolute;z-index:900;left:0;bottom:calc(var(--sheet-h,46vh) - 22px);font-size:10px;padding:2px 6px;border-radius:0 8px 0 0;
+  background:color-mix(in srgb,var(--panel) 80%,transparent);color:var(--muted);pointer-events:none}
+body.headup #huAttr{display:block}
 
 /* ---------- Bearbeiten / Zeichnen ---------- */
 .modebar{position:absolute;z-index:1150;top:calc(env(safe-area-inset-top) + 10px);left:12px;right:12px;display:none;align-items:center;gap:8px;
@@ -335,6 +345,7 @@ body.drawing #map,body.drawing #map *{cursor:crosshair;touch-action:none!importa
   <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5"/><circle cx="12" cy="7.8" r=".7" fill="currentColor"/></symbol>
 </svg>
 <div id="map"></div>
+<div id="huAttr"></div>
 <div id="toast"></div>
 <div id="busy"><div class="spin"></div><span id="busyText">Berechne …</span></div>
 
@@ -345,6 +356,7 @@ body.drawing #map,body.drawing #map *{cursor:crosshair;touch-action:none!importa
   </div>
   <div class="nfoot">
     <span id="navInfo"></span>
+    <button id="navOrient" aria-label="Kartenausrichtung"></button>
     <button id="navMute" aria-label="Ton"></button>
     <button id="navEnd" class="end" aria-label="Beenden"><svg class="i"><use href="#i-stop"/></svg></button>
   </div>
@@ -645,7 +657,7 @@ map.on("click", e => {
 /* ---------- Bottom-Sheet ---------- */
 const sheetSizes = ["46vh", "78vh", "24vh"];
 let sheetIdx = 0;
-function setSheet(i){ sheetIdx = i; document.documentElement.style.setProperty("--sheet-h", sheetSizes[i]); setTimeout(() => map.invalidateSize(), 280); }
+function setSheet(i){ sheetIdx = i; document.documentElement.style.setProperty("--sheet-h", sheetSizes[i]); setTimeout(() => headUpActive() ? huLayout() : map.invalidateSize(), 280); }
 $("grip").onclick = () => setSheet((sheetIdx + 1) % sheetSizes.length);
 
 /* ---------- Standort ---------- */
@@ -793,7 +805,9 @@ async function startNav(r){
   setArrow(turnIcon(6)); $("navDist").textContent = fmtDist(nav.cum[nav.cum.length - 1]);
   $("navText").textContent = "GPS wird gesucht …"; $("navInfo").textContent = "";
   setSheet(2);
+  nav.lastP = null;
   map.setView(r.coords[0], 17);
+  hu.angle = 0; huRotate(routeBearing(null)); huLayout();
   try { if (navigator.wakeLock) nav.wake = await navigator.wakeLock.request("screen"); } catch(e){}
   speak(`Navigation gestartet. Runde ${fmt(r.distKm)} Kilometer. Viel Spaß!`);
 
@@ -850,9 +864,88 @@ function setArrow(html, rot){
   $("navArrow").innerHTML = `<span style="display:grid;transform:rotate(${Math.round(rot || 0)}deg)">${html}</span>`;
 }
 
+/* ---------- Kartenausrichtung: Norden oben oder Fahrtrichtung oben ---------- */
+// Wie bei Google Maps: in der Navigation umschaltbar. Die Wahl wird gemerkt.
+const hu = { on: store.get("headUp", "0") === "1", angle: 0, area: null, drag: null, applied: false };
+function headUpActive(){ return !!(nav.active && hu.on); }
+function huLayout(){
+  const el = $("map");
+  el.style.cssText = "";                                   // ursprüngliche Größe messen
+  const want = headUpActive();
+  document.body.classList.toggle("headup", want);
+  if (!want){
+    if (hu.applied){
+      hu.applied = false;
+      if (hu.drag) map.dragging.enable();
+      map.options.touchZoom = map.options.doubleClickZoom = map.options.scrollWheelZoom = true;
+      document.body.style.removeProperty("--hu");
+    }
+    map.invalidateSize({ animate:false });
+    return;
+  }
+  const r = el.getBoundingClientRect(), D = Math.ceil(Math.hypot(r.width, r.height)) + 4;
+  hu.area = { w: r.width, h: r.height };
+  // Quadrat mit der Bildschirm-Diagonale, damit beim Drehen keine leeren Ecken entstehen
+  el.style.cssText = `inset:auto;left:${Math.round(r.left + (r.width - D) / 2)}px;top:${Math.round(r.top + (r.height - D) / 2)}px;` +
+                     `width:${D}px;height:${D}px;transform:rotate(${-hu.angle}deg)`;
+  if (!hu.applied){
+    hu.applied = true;
+    hu.drag = map.dragging.enabled(); map.dragging.disable();   // Verschieben passt nicht zur gedrehten Karte
+    map.options.touchZoom = map.options.doubleClickZoom = map.options.scrollWheelZoom = "center";
+  }
+  document.body.style.setProperty("--hu", hu.angle + "deg");
+  map.invalidateSize({ animate:false });
+  const a = $("huAttr"); a.textContent = (layers[curLayer].getAttribution() || "").replace(/<[^>]+>/g, "");
+}
+function huRotate(deg){
+  if (deg === null || !isFinite(deg)) return;
+  hu.angle += ((deg - hu.angle) % 360 + 540) % 360 - 180;    // kürzester Weg, kein Rückwärts-Kreiseln bei 359° → 1°
+  if (headUpActive()){
+    $("map").style.transform = `rotate(${-hu.angle}deg)`;
+    document.body.style.setProperty("--hu", hu.angle + "deg");
+  }
+  orientBtn();
+}
+// Richtung des Weges, dem man gerade folgt (aus der Route, stabil auch im Stehen); abseits der Route: Laufrichtung
+function routeBearing(p){
+  const r = nav.route, cum = nav.cum; if (!r || !cum) return null;
+  if (p){
+    const loc = locate(p);
+    if (loc.d > OFF_ROUTE_M) return nav.heading;
+    const pos = Math.max(loc.pos, cum[nav.idx]);
+    return bearing(pointAt(r.coords, cum, Math.max(0, pos - 5)).ll, pointAt(r.coords, cum, Math.min(cum[cum.length - 1], pos + 35)).ll);
+  }
+  return bearing(pointAt(r.coords, cum, 0).ll, pointAt(r.coords, cum, Math.min(cum[cum.length - 1], 40)).ll);
+}
+function orientBtn(){
+  const b = $("navOrient"); if (!b) return;
+  const rot = headUpActive() ? -hu.angle : 0;
+  b.innerHTML = `<span class="needle" style="transform:rotate(${rot}deg)"><svg width="22" height="22" viewBox="0 0 24 24"><path d="M12 2.5l4 9.5h-8z" fill="#ff5a4e"/><path d="M12 21.5l-4-9.5h8z" fill="currentColor" opacity=".85"/></svg></span>` +
+                  `<b>${hu.on ? "" : "N"}</b>`;
+  b.title = hu.on ? "Fahrtrichtung oben – tippen für Norden oben" : "Norden oben – tippen für Fahrtrichtung oben";
+}
+function follow(p){
+  if (!headUpActive()){ map.panTo(p, { animate:true }); return; }
+  huRotate(routeBearing(p));
+  // Standort ins untere Drittel, damit man mehr vom Weg vor sich sieht
+  const a = hu.angle * Math.PI / 180, off = (hu.area ? hu.area.h : 500) * 0.22;
+  const c = map.project(p).add(L.point(Math.sin(a) * off, -Math.cos(a) * off));
+  map.panTo(map.unproject(c), { animate:true });
+}
+$("navOrient").onclick = () => {
+  hu.on = !hu.on; store.set("headUp", hu.on ? "1" : "0");
+  if (hu.on) huRotate(nav.lastP ? routeBearing(nav.lastP) : routeBearing(null));
+  huLayout(); orientBtn();
+  if (nav.lastP) follow(nav.lastP); else if (nav.route) map.setView(nav.route.coords[0], map.getZoom());
+  toast(hu.on ? "Fahrtrichtung oben" : "Norden oben");
+};
+window.addEventListener("resize", () => { if (headUpActive()) setTimeout(huLayout, 120); });
+orientBtn();
+
 function updateNav(p){
   showMe(p[0], p[1]);
-  map.panTo(p, { animate:true });
+  nav.lastP = p;
+  follow(p);
   const r = nav.route, cum = nav.cum, total = cum[cum.length - 1];
 
   // Tatsächlich gelaufene Strecke aus der GPS-Spur (kleines Zittern im Stand wird ignoriert)
@@ -972,6 +1065,7 @@ function stopNav(silent){
   try { nav.wake && nav.wake.release(); } catch(e){} nav.wake = null;
   document.body.classList.remove("navigating");
   $("nav").style.display = "none";
+  huLayout(); orientBtn();
   setSheet(0);
   if (!silent) speak("Navigation beendet.");
 }
